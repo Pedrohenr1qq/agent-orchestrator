@@ -10,6 +10,7 @@ use App\Events\ToolApprovalRequested;
 use App\Models\AgentRun;
 use App\Models\Task;
 use App\Models\ToolApproval;
+use App\Services\AgentCostEstimator;
 use App\Services\WorkspaceManagerService;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -17,6 +18,7 @@ use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
 use Illuminate\Support\Facades\Log;
+use Laravel\Ai\Responses\Data\TextUsage;
 use Laravel\Ai\Streaming\Events\ReasoningDelta;
 use Laravel\Ai\Streaming\Events\TextDelta;
 use Laravel\Ai\Streaming\Events\ToolApprovalRequest;
@@ -134,6 +136,8 @@ class ExecuteAgentTaskJob implements ShouldQueue
                 }
             }
 
+            $usage = $stream->usage ?? new TextUsage;
+
             // If agent ran tools but finished without emitting text, prompt for a final comprehensive response
             if (empty(trim($accumulatedText))) {
                 $summaryAgent = app(GeneralistAgent::class);
@@ -155,6 +159,9 @@ class ExecuteAgentTaskJob implements ShouldQueue
                             ]);
                         }
                     }
+                    if ($summaryStream->usage !== null) {
+                        $usage = $usage->add($summaryStream->usage);
+                    }
                 } catch (Throwable $e) {
                     Log::warning("Could not generate fallback summary text: {$e->getMessage()}");
                 }
@@ -162,26 +169,19 @@ class ExecuteAgentTaskJob implements ShouldQueue
 
             // Execution finished
             $durationMs = (int) ((microtime(true) - $startTime) * 1000);
-            $usage = $stream->usage;
-
-            $promptTokens = $usage?->inputTokens ?? $usage?->promptTokens ?? 0;
-            $completionTokens = $usage?->outputTokens ?? $usage?->completionTokens ?? 0;
-            $reasoningTokens = $usage?->reasoningTokens ?? 0;
-            $totalTokens = $promptTokens + $completionTokens;
-
-            $cost = $this->calculateCost($node->provider, $node->model_name, $promptTokens, $completionTokens);
+            $cost = app(AgentCostEstimator::class)->estimate($node->provider, $node->model_name, $usage);
 
             $run->update([
                 'status' => 'completed',
-                'prompt_tokens' => $promptTokens,
-                'completion_tokens' => $completionTokens,
-                'reasoning_tokens' => $reasoningTokens,
+                'prompt_tokens' => $usage->inputTokens,
+                'completion_tokens' => $usage->outputTokens,
+                'reasoning_tokens' => $usage->reasoningTokens ?? 0,
                 'cost_usd' => $cost,
                 'duration_ms' => $durationMs,
             ]);
 
             // Update Task totals
-            $task->increment('total_tokens', $totalTokens);
+            $task->increment('total_tokens', $usage->totalTokens());
             $task->increment('total_cost_usd', $cost);
             $task->refresh();
 
@@ -260,22 +260,5 @@ class ExecuteAgentTaskJob implements ShouldQueue
         }
 
         return $data;
-    }
-
-    protected function calculateCost(?string $provider, ?string $model, int $promptTokens, int $completionTokens): float
-    {
-        // Cost per 1 million tokens ($)
-        [$inputPrice, $outputPrice] = match (strtolower($provider ?? '')) {
-            'anthropic' => [3.00, 15.00], // Claude 3.7 Sonnet estimate
-            'openai' => [2.50, 10.00],    // GPT-4o estimate
-            'gemini', 'google' => [0.15, 0.60], // Gemini 2.5 Flash estimate
-            'deepseek' => [0.14, 0.28],
-            default => [1.00, 3.00],
-        };
-
-        $inputCost = ($promptTokens / 1_000_000) * $inputPrice;
-        $outputCost = ($completionTokens / 1_000_000) * $outputPrice;
-
-        return round($inputCost + $outputCost, 6);
     }
 }

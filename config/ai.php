@@ -13,6 +13,13 @@ return [
     |
     */
 
+    // Optional USD per million tokens, indexed by provider and exact model ID.
+    // Missing cache rates use the input rate. Without a complete input/output
+    // pair, the existing provider estimate applies.
+    'model_pricing' => [
+        // 'openai' => ['example.v1' => ['input' => 2, 'output' => 8, 'cache_read' => 0.5, 'cache_write' => 3]],
+    ],
+
     'default' => 'openai',
     'default_for_images' => 'gemini',
     'default_for_audio' => 'openai',
